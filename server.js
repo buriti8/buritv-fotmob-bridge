@@ -106,6 +106,14 @@ async function fetchViaPage(pageUrl, matchFn) {
 
 // ── Caché por variante (tvguide con/sin timezone, matches) ───────────────
 const cache = new Map(); // key → { at, data, inflight }
+// Render corta la conexión a los ~30s; hay que responder antes de eso aunque
+// el navegador siga cargando - el pedido sigue atrás y llena la caché para
+// la próxima consulta (nowPlaying.js ya tolera un 503 ocasional).
+const RESPOND_BY_MS = 20000;
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 async function cached(key, ttl, loader) {
     const c = cache.get(key) || { at: 0, data: null, inflight: null };
@@ -128,9 +136,18 @@ async function cached(key, ttl, loader) {
             .finally(() => {
                 c.inflight = null;
             });
+        c.inflight.catch(() => {}); // ya se loguea arriba; que no quede sin manejar
     }
-    if (!c.data) return c.inflight; // primera vez: hay que esperar
-    return c.data; // ya hay algo bueno: se sirve ya, se actualiza atrás
+    if (c.data) return c.data; // ya hay algo bueno: se sirve ya, se actualiza atrás
+    // Primera vez: hay que esperar, pero no más de lo que Render deja antes de cortar
+    const timedOut = Symbol('timeout');
+    const result = await Promise.race([c.inflight, sleep(RESPOND_BY_MS).then(() => timedOut)]);
+    if (result === timedOut) {
+        const e = new Error('todavía cargando, reintentá en un rato');
+        e.stillLoading = true;
+        throw e;
+    }
+    return result;
 }
 
 function tvguide(country, timezone) {
@@ -182,6 +199,7 @@ const server = http.createServer(async (req, res) => {
         }
         return json(res, 404, { error: 'not found' });
     } catch (e) {
+        if (e.stillLoading) return json(res, 503, { error: 'still loading' });
         console.log(`[fotmob-bridge] ${req.url}: ${e.message}`);
         return json(res, 502, { error: 'fotmob fetch failed' });
     }
