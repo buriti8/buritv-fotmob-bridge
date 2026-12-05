@@ -45,10 +45,16 @@ async function ensureBrowser() {
         const b = await puppeteer.launch({
             executablePath: CHROMIUM_PATH,
             headless: true,
+            timeout: 60000,
+            protocolTimeout: 90000,
             args: [
                 '--no-sandbox',
                 '--disable-setuid-sandbox',
                 '--disable-dev-shm-usage',
+                '--disable-gpu',
+                '--disable-crash-reporter',
+                '--disable-breakpad',
+                '--no-first-run',
                 `--user-data-dir=${join(tmpdir(), 'buritv-fotmob-bridge-chromium')}`,
             ],
         });
@@ -65,18 +71,49 @@ async function ensureBrowser() {
     }
 }
 
+// Si browser.close() no responde (Chrome quedó zombie), lo mata a la fuerza
+// en vez de dejar un proceso huérfano consumiendo el límite del contenedor.
+async function forceClose(b) {
+    if (!b) return;
+    try {
+        await Promise.race([
+            b.close(),
+            sleep(10000).then(() => {
+                throw new Error('browser.close() no respondió a tiempo');
+            }),
+        ]);
+    } catch (e) {
+        console.log(`[fotmob-bridge] no se pudo cerrar el navegador a tiempo, forzando: ${e.message}`);
+        try {
+            b.process()?.kill('SIGKILL');
+        } catch {
+            // nada más que hacer
+        }
+    }
+}
+
 function stopIdleBrowser() {
     if (browser && Date.now() - browserLastUse > BROWSER_IDLE_MS) {
         const b = browser;
         browser = null;
-        b.close().catch(() => {});
+        forceClose(b);
     }
 }
 
 async function closeBrowser() {
     const b = browser;
     browser = null;
-    if (b) await b.close().catch(() => {});
+    await forceClose(b);
+}
+
+// El browser compartido quedó en mal estado (crash, protocolo colgado): se
+// descarta para que el próximo pedido lance uno limpio.
+async function discardBrowser(reason) {
+    const b = browser;
+    browser = null;
+    if (!b) return;
+    console.log(`[fotmob-bridge] descartando navegador: ${reason}`);
+    await forceClose(b);
 }
 
 /** Carga pageUrl y devuelve el JSON de la primera respuesta 200 cuya URL cumpla matchFn. */
@@ -85,6 +122,7 @@ async function fetchViaPage(pageUrl, matchFn) {
     browserLastUse = Date.now();
     const page = await b.newPage();
     try {
+        page.setDefaultTimeout(NAV_TIMEOUT_MS);
         await page.setUserAgent(
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         );
@@ -102,7 +140,14 @@ async function fetchViaPage(pageUrl, matchFn) {
             (res) => res.status() === 200 && matchFn(res.url()),
             { timeout: NAV_TIMEOUT_MS },
         );
-        await page.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+        try {
+            await page.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+        } catch (e) {
+            // Si ni siquiera pudo navegar, probablemente el navegador/página
+            // está en mal estado, no es solo que FotMob tardó.
+            e.browserSuspect = true;
+            throw e;
+        }
         try {
             const res = await responsePromise;
             return await res.json();
@@ -127,26 +172,41 @@ function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Si una carga queda colgada mucho más de lo que puede tardar en condiciones
+// normales, se asume rota: se libera la key y se descarta el browser.
+const STUCK_AFTER_MS = Math.max(NAV_TIMEOUT_MS * 2, 90000);
+
+function looksLikeBrokenBrowser(e) {
+    return Boolean(e?.browserSuspect) || /Protocol error|Target closed|Session closed|Connection closed/i.test(e?.message || '');
+}
+
 async function cached(key, ttl, loader) {
-    const c = cache.get(key) || { at: 0, data: null, inflight: null };
+    const c = cache.get(key) || { at: 0, data: null, inflight: null, startedAt: 0, token: null };
     cache.set(key, c);
     const fresh = Date.now() - c.at < ttl;
     if (fresh) return c.data;
     if (!c.inflight) {
+        const token = Symbol('load');
+        c.token = token;
+        c.startedAt = Date.now();
         c.inflight = loader()
             .then((data) => {
+                if (c.token !== token) return data; // el watchdog ya la dio por colgada
                 c.data = data;
                 c.at = Date.now();
                 return data;
             })
             .catch((e) => {
                 console.log(`[fotmob-bridge] ${key}: ${e.message}`);
-                // Reintentar pronto, no en cada pedido
-                c.at = Date.now() - ttl + 15000;
+                if (c.token === token) {
+                    // Reintentar pronto, no en cada pedido
+                    c.at = Date.now() - ttl + 15000;
+                    if (looksLikeBrokenBrowser(e)) discardBrowser(`${key}: ${e.message}`).catch(() => {});
+                }
                 throw e;
             })
             .finally(() => {
-                c.inflight = null;
+                if (c.token === token) c.inflight = null;
             });
         c.inflight.catch(() => {}); // ya se loguea arriba; que no quede sin manejar
     }
@@ -219,7 +279,19 @@ const server = http.createServer(async (req, res) => {
     }
 });
 
+function checkStuckLoads() {
+    for (const [key, c] of cache) {
+        if (c.inflight && Date.now() - c.startedAt > STUCK_AFTER_MS) {
+            console.log(`[fotmob-bridge] ${key}: la carga anterior quedó colgada más de ${STUCK_AFTER_MS}ms, se libera`);
+            c.token = null; // un resultado tardío de la carga vieja ya no pisa nada
+            c.inflight = null;
+            discardBrowser(`${key}: carga colgada`).catch(() => {});
+        }
+    }
+}
+
 setInterval(stopIdleBrowser, 60000);
+setInterval(checkStuckLoads, 30000);
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
     process.on(sig, () => {
