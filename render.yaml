@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: buritv-fotmob-bridge
+    env: docker
+    plan: free
+    envVars:
+      - key: BRIDGE_KEY
+        generateValue: true
