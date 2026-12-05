@@ -27,7 +27,7 @@ const CHROMIUM_PATH = process.env.PUPPETEER_EXECUTABLE_PATH || '/usr/bin/chromiu
 
 const TVGUIDE_TTL_MS = 30 * 60 * 1000;
 const MATCHES_TTL_MS = 60 * 1000;
-const NAV_TIMEOUT_MS = 25000;
+const NAV_TIMEOUT_MS = 45000;
 const BROWSER_IDLE_MS = 10 * 60 * 1000;
 
 // ── Navegador compartido, perezoso, se cierra solo tras inactividad ──────
@@ -82,13 +82,23 @@ async function fetchViaPage(pageUrl, matchFn) {
             if (t === 'image' || t === 'stylesheet' || t === 'font' || t === 'media') req.abort();
             else req.continue();
         });
+        const seen = [];
+        page.on('response', (res) => {
+            if (res.url().includes('/api/data/')) seen.push(`${res.status()} ${res.url()}`);
+        });
         const responsePromise = page.waitForResponse(
             (res) => res.status() === 200 && matchFn(res.url()),
             { timeout: NAV_TIMEOUT_MS },
         );
         await page.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
-        const res = await responsePromise;
-        return await res.json();
+        try {
+            const res = await responsePromise;
+            return await res.json();
+        } catch (e) {
+            const title = await page.title().catch(() => '?');
+            console.log(`[fotmob-bridge] debug title="${title}" url=${page.url()} apiSeen=${JSON.stringify(seen)}`);
+            throw e;
+        }
     } finally {
         await page.close().catch(() => {});
     }
