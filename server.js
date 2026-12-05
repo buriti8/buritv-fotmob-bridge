@@ -33,24 +33,36 @@ const BROWSER_IDLE_MS = 10 * 60 * 1000;
 // ── Navegador compartido, perezoso, se cierra solo tras inactividad ──────
 let browser = null;
 let browserLastUse = 0;
+// Dos pedidos concurrentes no deben lanzar Chromium cada uno por su cuenta:
+// chocan por el mismo --user-data-dir (SingletonLock) y uno muere.
+let launching = null;
 
 async function ensureBrowser() {
     if (browser && browser.connected) return browser;
-    const puppeteer = (await import('puppeteer-core')).default;
-    browser = await puppeteer.launch({
-        executablePath: CHROMIUM_PATH,
-        headless: true,
-        args: [
-            '--no-sandbox',
-            '--disable-setuid-sandbox',
-            '--disable-dev-shm-usage',
-            `--user-data-dir=${join(tmpdir(), 'buritv-fotmob-bridge-chromium')}`,
-        ],
-    });
-    browser.on('disconnected', () => {
-        if (browser) browser = null;
-    });
-    return browser;
+    if (launching) return launching;
+    launching = (async () => {
+        const puppeteer = (await import('puppeteer-core')).default;
+        const b = await puppeteer.launch({
+            executablePath: CHROMIUM_PATH,
+            headless: true,
+            args: [
+                '--no-sandbox',
+                '--disable-setuid-sandbox',
+                '--disable-dev-shm-usage',
+                `--user-data-dir=${join(tmpdir(), 'buritv-fotmob-bridge-chromium')}`,
+            ],
+        });
+        b.on('disconnected', () => {
+            if (browser === b) browser = null;
+        });
+        browser = b;
+        return b;
+    })();
+    try {
+        return await launching;
+    } finally {
+        launching = null;
+    }
 }
 
 function stopIdleBrowser() {
@@ -161,7 +173,9 @@ function tvguide(country, timezone) {
             (u) =>
                 u.includes('/api/data/tvguide') &&
                 u.includes(`country=${country}`) &&
-                (timezone ? u.includes('timezone=') : !u.includes('timezone=')),
+                // Sin timezone pedido, FotMob igual responde con "timezone=UTC"
+                // (su default), no sin el parámetro: aceptarlo también.
+                (timezone ? u.includes(`timezone=${encodeURIComponent(timezone)}`) : true),
         ),
     );
 }
