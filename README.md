@@ -1,30 +1,29 @@
 # buritv-fotmob-bridge
 
-Puente que scrapea `fotmob.com` con un Chromium headless (Puppeteer) para esquivar su
-protección anti-bot (`x-mas`), y expone el resultado con la misma forma de URL que la API
-real de FotMob. Usado por [BuriTV](../buritv_web) para alimentar la "agenda" (qué partido está
-dando cada canal).
+Puente a `fotmob.com` para BuriTV ([buritv_web](../buritv_web)), que alimenta la "agenda"
+(qué partido está dando cada canal). La API de FotMob pide un header anti-bot (`x-mas`), pero
+sus páginas ya traen los mismos datos en el HTML (`<script id="__NEXT_DATA__">`): el puente
+baja la página con un GET normal y devuelve ese JSON. Sin navegador, usa ~30 MB de RAM y entra
+de sobra en el plan free de Render (512 MB).
 
 ## Rutas
 
 - `GET /health` → `{ ok: true }`, sin autenticación.
-- `GET /api/data/tvguide?country=co` → guía de TV (sin horario local).
-- `GET /api/data/tvguide?country=co&timezone=America/Bogota` → guía de TV (con horario local;
-  trae partidos nocturnos que la variante sin `timezone` pierde por el corte a las 00:00 UTC).
-- `GET /api/data/matches?date=...&timezone=...` → estado de los partidos de hoy (el `date` se
-  ignora, siempre se consulta "hoy" desde la home de FotMob, que ya incluye madrugada).
+- `GET /api/data/tvguide?country=co` → guía de TV, igual que la API de FotMob (días agrupados
+  por fecha UTC). Acepta `timezone=...` por compatibilidad, pero no cambia la respuesta.
+- `GET /api/data/matches?ids=1,2,3` → `{ leagues: [{ matches: [{ id, status, home, away }] }] }`
+  con el estado de esos partidos (en vivo, minuto, marcador), leído de la página de cada uno.
+  Hasta 30 ids por pedido.
 
 Todas salvo `/health` exigen el header `X-Bridge-Key` con el valor de `BRIDGE_KEY`; si no
 coincide, `401`.
 
 ## Probar localmente
 
-Necesitás Chrome o Chromium instalado. Con Chrome de Windows, por ejemplo:
+Solo hace falta Node 22 (no tiene dependencias):
 
 ```powershell
-$env:PUPPETEER_EXECUTABLE_PATH="C:\Program Files\Google\Chrome\Application\chrome.exe"
 $env:BRIDGE_KEY="loquesea"
-npm install
 npm start
 ```
 
@@ -36,8 +35,10 @@ curl -H "X-Bridge-Key: loquesea" "http://localhost:10000/api/data/tvguide?countr
 
 ```powershell
 docker build -t buritv-fotmob-bridge .
-docker run --rm -p 10000:10000 -e BRIDGE_KEY=loquesea buritv-fotmob-bridge
+docker run --rm -p 10000:10000 --memory=512m --cpus=0.1 -e BRIDGE_KEY=loquesea buritv-fotmob-bridge
 ```
+
+(`--memory=512m --cpus=0.1` son los límites del plan free de Render.)
 
 ## Desplegar en Render
 
@@ -52,5 +53,5 @@ docker run --rm -p 10000:10000 -e BRIDGE_KEY=loquesea buritv-fotmob-bridge
    - `FOTMOB_BRIDGE_KEY=<el mismo BRIDGE_KEY>`
 
 El plan free de Render duerme el servicio tras ~15 min sin tráfico; el primer pedido después
-de eso tarda 30-50 s en levantar. Mientras BuriTV lo esté consultando regularmente (hay
+de eso tarda en levantar. Mientras BuriTV lo esté consultando regularmente (hay
 partidos en vivo) se mantiene despierto solo.

@@ -1,12 +1,12 @@
 {
     "name": "buritv-fotmob-bridge",
     "private": true,
-    "version": "0.1.0",
+    "version": "0.2.0",
     "type": "module",
+    "engines": {
+        "node": ">=22"
+    },
     "scripts": {
         "start": "node server.js"
-    },
-    "dependencies": {
-        "puppeteer-core": "^23.11.1"
     }
 }
