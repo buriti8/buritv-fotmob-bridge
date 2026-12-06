@@ -117,7 +117,7 @@ async function discardBrowser(reason) {
 }
 
 /** Carga pageUrl y devuelve el JSON de la primera respuesta 200 cuya URL cumpla matchFn. */
-async function fetchViaPage(pageUrl, matchFn) {
+async function fetchViaPage(pageUrl, matchFn, timezone) {
     const b = await ensureBrowser();
     browserLastUse = Date.now();
     const page = await b.newPage();
@@ -126,6 +126,11 @@ async function fetchViaPage(pageUrl, matchFn) {
         await page.setUserAgent(
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         );
+        // FotMob ya no lee el ?timezone= de la URL: arma su pedido a la API
+        // según el timezone real del navegador (Intl). Sin esto, el reloj del
+        // contenedor (UTC) nunca coincide con el que pedimos y el pedido
+        // jamás matchea - queda colgado hasta el timeout, siempre.
+        if (timezone) await page.emulateTimezone(timezone).catch(() => {});
         await page.setRequestInterception(true);
         page.on('request', (req) => {
             const t = req.resourceType();
@@ -233,9 +238,11 @@ function tvguide(country, timezone) {
             (u) =>
                 u.includes('/api/data/tvguide') &&
                 u.includes(`country=${country}`) &&
-                // Sin timezone pedido, FotMob igual responde con "timezone=UTC"
-                // (su default), no sin el parámetro: aceptarlo también.
-                (timezone ? u.includes(`timezone=${encodeURIComponent(timezone)}`) : true),
+                // Con el navegador ya puesto en ese timezone (emulateTimezone),
+                // FotMob a veces repite el parámetro y a veces no lo manda
+                // porque coincide con su default para ese reloj: aceptar ambos.
+                (timezone ? !u.includes('timezone=') || u.includes(`timezone=${encodeURIComponent(timezone)}`) : true),
+            timezone,
         ),
     );
 }
